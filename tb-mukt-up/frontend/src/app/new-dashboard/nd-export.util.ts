@@ -76,6 +76,7 @@ export async function buildNewDashboardWorkbook(
       ['Reporting GPs', k['reportingGps']],
       ['Total Eligible GPs', k['eligibleGps']],
       ['GPs Qualified', k['qualifiedGps']],
+      ['Pending GPs', k['pendingGps']],
       ['Bronze GPs', k['bronzeGps']],
       ['Silver GPs', k['silverGps']],
       ['Gold GPs', k['goldGps']],

@@ -33,6 +33,31 @@ export interface TuDirectoryDetail {
   tus: { name: string; annualTarget: number }[];
 }
 
+export type TbmpCell = string | number | null;
+
+export interface TbmpYearSheet {
+  name: string;
+  title: string | null;
+  headers: string[];
+  rows: TbmpCell[][];
+}
+
+export interface TbmpYearSheetMeta {
+  index: number;
+  name: string;
+  title: string | null;
+}
+
+export interface TbmpYearDataResponse {
+  year: number;
+  label: string;
+  availableYears: number[];
+  scopedDistrict: string | null;
+  sheets: TbmpYearSheetMeta[];
+  sheetIndex: number;
+  sheet: TbmpYearSheet | null;
+}
+
 @Injectable({ providedIn: 'root' })
 export class TuDirectoryService {
   constructor(private api: ApiService) {}
@@ -54,5 +79,23 @@ export class TuDirectoryService {
     return this.api.get<{ success: boolean; data: TuDirectoryDetail }>(
       `/tu-directory/district?${qs.toString()}`
     );
+  }
+
+  yearData(year: number, sheet?: number, q?: string) {
+    const qs = new URLSearchParams({ year: String(year) });
+    if (sheet != null) qs.set('sheet', String(sheet));
+    if (q?.trim()) qs.set('q', q.trim());
+    return this.api.get<{ success: boolean; data: TbmpYearDataResponse }>(
+      `/tu-directory/year-data?${qs.toString()}`
+    );
+  }
+
+  exportYearData(year: number, sheet?: number, q?: string) {
+    const qs = new URLSearchParams({ year: String(year) });
+    if (sheet != null) qs.set('sheet', String(sheet));
+    if (q?.trim()) qs.set('q', q.trim());
+    return this.api.get<Blob>(`/tu-directory/year-data/export?${qs.toString()}`, {
+      responseType: 'blob' as 'json',
+    });
   }
 }

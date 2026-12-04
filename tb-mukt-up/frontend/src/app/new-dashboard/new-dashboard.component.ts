@@ -435,8 +435,8 @@ export class NewDashboardComponent implements OnInit {
       this.tableRows = d.rows.map((r) => ({
         ...r,
         bronze: r.award === 'BRONZE' ? 1 : 0,
-        silver: r.award === 'SILVER' ? 1 : 0,
-        gold: r.award === 'GOLD' ? 1 : 0,
+        silver: r.prevSilver ? 1 : 0,
+        gold: r.prevGold ? 1 : 0,
       }));
     } else {
       const top = d.rows

@@ -35,38 +35,63 @@ function applyReportingPeriodFilter(where, params, filters = {}) {
   }
 }
 
+function toPositiveId(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function applyScope(user, filters = {}) {
+  const role = String(user?.role || '').toUpperCase();
   const where = ['1=1'];
   const params = {};
 
-  if (user.role === 'DIVISION' && user.divisionId) {
-    where.push('e.division_id = @scopeDivisionId');
-    params.scopeDivisionId = user.divisionId;
+  if (role === 'DIVISION') {
+    const divId = toPositiveId(user.divisionId);
+    if (divId) {
+      where.push('e.division_id = @scopeDivisionId');
+      params.scopeDivisionId = divId;
+    }
   }
-  if (user.role === 'DISTRICT' && user.districtId) {
+  if (role === 'DISTRICT') {
+    const distId = toPositiveId(user.districtId);
+    if (!distId) {
+      throw new AppError('No district assigned to your account', 403);
+    }
     where.push('e.district_id = @scopeDistrictId');
-    params.scopeDistrictId = user.districtId;
+    params.scopeDistrictId = distId;
   }
-  // Tehsil list comes from dbo.Block — same as Overview / TB Entry List: always scope by block_id
-  if ((user.role === 'TEHSIL' || user.role === 'BLOCK') && (user.blockId || user.tehsilId)) {
+  // Tehsil list comes from dbo.Block ? same as Overview / TB Entry List: always scope by block_id
+  if (role === 'TEHSIL' || role === 'BLOCK') {
+    const blkId = toPositiveId(user.blockId) || toPositiveId(user.tehsilId);
+    if (!blkId) {
+      throw new AppError('No block assigned to your account', 403);
+    }
     where.push('e.block_id = @scopeBlockId');
-    params.scopeBlockId = user.blockId || user.tehsilId;
+    params.scopeBlockId = blkId;
+    const distId = toPositiveId(user.districtId);
+    if (distId) {
+      where.push('e.district_id = @scopeDistrictId');
+      params.scopeDistrictId = distId;
+    }
   }
-  if ((user.role === 'GP' || user.role === 'VILLAGE') && user.gpId) {
-    where.push('e.gp_id = @scopeGpId');
-    params.scopeGpId = user.gpId;
+  if (role === 'GP' || role === 'VILLAGE') {
+    const gpId = toPositiveId(user.gpId);
+    if (gpId) {
+      where.push('e.gp_id = @scopeGpId');
+      params.scopeGpId = gpId;
+    }
   }
 
-  // Block-scoped users already filtered by block_id; skip client districtId to avoid JWT mismatch emptying results
-  if (filters.districtId && user.role !== 'TEHSIL' && user.role !== 'BLOCK') {
+  // Only allow client district/block filters when user's role is above that level
+  if (filters.districtId && role !== 'DISTRICT' && role !== 'TEHSIL' && role !== 'BLOCK' && role !== 'GP' && role !== 'VILLAGE') {
     where.push('e.district_id = @districtId');
     params.districtId = Number(filters.districtId);
   }
-  if (filters.blockId || filters.tehsilId) {
+  if ((filters.blockId || filters.tehsilId) && role !== 'TEHSIL' && role !== 'BLOCK' && role !== 'GP' && role !== 'VILLAGE') {
     where.push('e.block_id = @blockId');
     params.blockId = Number(filters.blockId || filters.tehsilId);
   }
-  if (filters.gpId) {
+  if (filters.gpId && role !== 'GP' && role !== 'VILLAGE') {
     where.push('e.gp_id = @gpId');
     params.gpId = Number(filters.gpId);
   }
@@ -347,102 +372,161 @@ async function getSummary(user, filters) {
     scopeNoYearParams
   );
 
-  // Overview-parity KPIs ? same definitions as newDashboard AGG_COLUMNS / getMasterTotals.
+  // Overview-parity KPIs ? exact same definitions as newDashboard AGG_COLUMNS / getMasterTotals.
+  // Respects From/To period range when provided; defaults to Jan..reportingMonth of selected year.
+  const parityTo = parseYearMonth(filters.dateTo) || { year, month: reportingMonth };
+  const parityFrom = parseYearMonth(filters.dateFrom) || { year: parityTo.year, month: 1 };
+  const parityParams = {
+    ...scopeNoYearParams,
+    pFromYear: parityFrom.year,
+    pFromMonth: parityFrom.month,
+    pToYear: parityTo.year,
+    pToMonth: parityTo.month,
+  };
+
   const overviewParity = await query(
     `
     SELECT
       COUNT(*) AS reportingGps,
       COUNT(DISTINCT g.district_id) AS reportingDistricts,
       COUNT(DISTINCT g.block_id) AS reportingBlocks,
-      ISNULL(SUM(CASE WHEN g.pop > 0 AND g.cases * 1000.0 <= g.pop THEN 1 ELSE 0 END), 0) AS eligibleGps,
-      ISNULL(SUM(
-        CASE
-          WHEN g.pop > 0
-           AND g.tests > 0
-           AND g.cases * 1000.0 <= g.pop
-           AND g.tests >= CEILING(g.pop * 30 / 1000.0)
-          THEN 1 ELSE 0
-        END
-      ), 0) AS overviewQualifiedGps,
+      ISNULL(SUM(g.eligible), 0) AS eligibleGps,
+      ISNULL(SUM(g.qualified), 0) AS overviewQualifiedGps,
+      ISNULL(SUM(g.pendingGp), 0) AS pendingGps,
       ISNULL(SUM(CASE WHEN g.award = 'BRONZE' THEN 1 ELSE 0 END), 0) AS bronzeGps,
-      ISNULL(SUM(CASE WHEN g.award = 'SILVER' THEN 1 ELSE 0 END), 0) AS silverGps,
-      ISNULL(SUM(CASE WHEN g.award = 'GOLD' THEN 1 ELSE 0 END), 0) AS goldGps,
-      ISNULL(SUM(CASE WHEN g.pending BETWEEN 1 AND 50 THEN 1 ELSE 0 END), 0) AS pendingBelow50,
-      ISNULL(SUM(CASE WHEN g.pending > 50 THEN 1 ELSE 0 END), 0) AS pendingAbove50Gps,
+      ISNULL(SUM(CASE WHEN g.pendingGp = 1 AND g.pending BETWEEN 1 AND 50 THEN 1 ELSE 0 END), 0) AS pendingBelow50,
+      ISNULL(SUM(CASE WHEN g.pendingGp = 1 AND g.pending > 50 THEN 1 ELSE 0 END), 0) AS pendingAbove50Gps,
       ISNULL(SUM(CASE WHEN g.cases = 0 THEN 1 ELSE 0 END), 0) AS zeroCaseGps,
-      ISNULL(SUM(CASE WHEN g.cases = 0 AND g.pending > 0 THEN 1 ELSE 0 END), 0) AS zeroCasePendingGps,
+      ISNULL(SUM(CASE WHEN g.eligible = 1 AND g.cases = 0 AND g.pending > 0 THEN 1 ELSE 0 END), 0) AS zeroCasePendingGps,
       ISNULL(SUM(CASE WHEN g.poshanPending > 0 THEN 1 ELSE 0 END), 0) AS poshanPendingGps
     FROM (
       SELECT
-        e.gp_id,
-        MAX(e.district_id) AS district_id,
-        MAX(e.block_id) AS block_id,
-        ISNULL(MAX(e.gp_population), 0) AS pop,
-        ISNULL(SUM(e.tested_naat), 0) AS tests,
-        ISNULL(SUM(e.tb_diagnosed), 0) AS cases,
+        base.gp_id,
+        base.district_id,
+        base.block_id,
+        base.cases,
+        base.poshanPending,
+        base.award,
+        base.eligible,
+        CASE WHEN base.eligible = 1 AND base.tests >= base.target THEN 1 ELSE 0 END AS qualified,
+        CASE WHEN base.eligible = 1 AND base.tests < base.target THEN 1 ELSE 0 END AS pendingGp,
         CASE
-          WHEN ISNULL(MAX(e.gp_population), 0) > 0
-           AND CEILING(ISNULL(MAX(e.gp_population), 0) * 30 / 1000.0) > ISNULL(SUM(e.tested_naat), 0)
-          THEN CAST(CEILING(ISNULL(MAX(e.gp_population), 0) * 30 / 1000.0) - ISNULL(SUM(e.tested_naat), 0) AS INT)
+          WHEN base.eligible = 1 AND base.target > base.tests
+          THEN CAST(ROUND(base.target - base.tests, 0) AS INT)
           ELSE 0
-        END AS pending,
-        CASE
-          WHEN ISNULL(SUM(e.poshan_consented), 0) > ISNULL(SUM(e.poshan_received), 0)
-          THEN ISNULL(SUM(e.poshan_consented), 0) - ISNULL(SUM(e.poshan_received), 0)
-          ELSE 0
-        END AS poshanPending,
-        CASE
-          WHEN MAX(q.medal) IN ('BRONZE', 'SILVER', 'GOLD') THEN MAX(q.medal)
-          ELSE 'NOT_QUALIFIED'
-        END AS award
-      FROM dbo.tb_mukt_entries e
-      LEFT JOIN dbo.tb_mukt_qualification_history q
-        ON q.gp_id = e.gp_id AND q.year = @qYear
-      WHERE ${baseWhere}
-        AND e.reporting_year = @qYear
-        AND e.reporting_month BETWEEN 1 AND @reportingMonth
-      GROUP BY e.gp_id
+        END AS pending
+      FROM (
+        SELECT
+          e.gp_id,
+          MAX(e.district_id) AS district_id,
+          MAX(e.block_id) AS block_id,
+          ISNULL(MAX(e.gp_population), 0) AS pop,
+          ISNULL(SUM(ISNULL(e.tested_naat, 0)), 0) AS tests,
+          ISNULL(SUM(ISNULL(e.tb_diagnosed, 0)), 0) AS cases,
+          CASE
+            WHEN ISNULL(MAX(e.gp_population), 0) > 0
+            THEN CAST(CEILING(ISNULL(MAX(e.gp_population), 0) * 30 / 1000.0) AS INT)
+            ELSE 0
+          END AS target,
+          CASE
+            WHEN ISNULL(MAX(e.gp_population), 0) > 0
+             AND ISNULL(SUM(ISNULL(e.tb_diagnosed, 0)), 0) * 1000.0 <= ISNULL(MAX(e.gp_population), 0)
+            THEN 1 ELSE 0
+          END AS eligible,
+          CASE
+            WHEN ISNULL(SUM(ISNULL(e.poshan_consented, 0)), 0) > ISNULL(SUM(ISNULL(e.poshan_received, 0)), 0)
+            THEN ISNULL(SUM(ISNULL(e.poshan_consented, 0)), 0) - ISNULL(SUM(ISNULL(e.poshan_received, 0)), 0)
+            ELSE 0
+          END AS poshanPending,
+          CASE
+            WHEN MAX(q.medal) IN ('BRONZE', 'SILVER', 'GOLD') THEN MAX(q.medal)
+            ELSE 'NOT_QUALIFIED'
+          END AS award
+        FROM dbo.tb_mukt_entries e
+        LEFT JOIN dbo.tb_mukt_qualification_history q
+          ON q.gp_id = e.gp_id AND q.year = @pToYear AND q.district_id = e.district_id
+        WHERE ${scopeNoYear}
+          AND (e.reporting_year > @pFromYear OR (e.reporting_year = @pFromYear AND e.reporting_month >= @pFromMonth))
+          AND (e.reporting_year < @pToYear OR (e.reporting_year = @pToYear AND e.reporting_month <= @pToMonth))
+        GROUP BY e.gp_id
+      ) base
     ) g
     `,
-    baseParams
+    parityParams
   );
 
-  // Exact same master totals as Overview (newDashboard.getMasterTotals).
-  const masterParams = {};
+  // Exact same master totals + historical Silver/Gold medals (2024..pToYear-1) matched by stable DB IDs.
+  const masterParams = { pToYear: parityTo.year };
   const districtFilter = ['ISNULL(d.IsDeleted, 0) = 0'];
   const blockFilter = ['ISNULL(b.IsDeleted, 0) = 0'];
   const gpFilter = ['ISNULL(g.IsDeleted, 0) = 0'];
+  const histFilter = [
+    'ISNULL(g.IsDeleted, 0) = 0',
+    'q.year >= 2024',
+    'q.year < @pToYear',
+    'q.district_id = g.FK_DistrictID',
+  ];
+  const scopeDivisionId = baseParams.scopeDivisionId || baseParams.divisionId;
   const scopeDistrictId = baseParams.scopeDistrictId || baseParams.districtId;
   const scopeBlockId = baseParams.scopeBlockId || baseParams.blockId;
-  if (baseParams.scopeDivisionId || baseParams.divisionId) {
-    masterParams.divisionId = baseParams.scopeDivisionId || baseParams.divisionId;
+  const scopeGpId = baseParams.scopeGpId || baseParams.gpId;
+  if (scopeDivisionId) {
+    masterParams.divisionId = scopeDivisionId;
     districtFilter.push('d.FK_DivisionID = @divisionId');
     blockFilter.push('b.FK_DivisionID = @divisionId');
     gpFilter.push('g.FK_DivisionID = @divisionId');
+    histFilter.push('g.FK_DivisionID = @divisionId');
   }
   if (scopeDistrictId) {
     masterParams.districtId = scopeDistrictId;
     districtFilter.push('d.PK_UniqueID = @districtId');
     blockFilter.push('b.FK_DistrictID = @districtId');
     gpFilter.push('g.FK_DistrictID = @districtId');
+    histFilter.push('g.FK_DistrictID = @districtId');
   }
   if (scopeBlockId) {
     masterParams.blockId = scopeBlockId;
     blockFilter.push('b.PK_UniqueID = @blockId');
     gpFilter.push('g.FK_BlockID = @blockId');
+    histFilter.push('g.FK_BlockID = @blockId');
   }
-  const masterCounts = await query(
-    `
-    SELECT
-      (SELECT COUNT(*) FROM dbo.District d WHERE ${districtFilter.join(' AND ')}) AS totalDistricts,
-      (SELECT COUNT(*) FROM dbo.Block b WHERE ${blockFilter.join(' AND ')}) AS totalBlocks,
-      (SELECT COUNT(*) FROM dbo.GramPanchayat g WHERE ${gpFilter.join(' AND ')}) AS totalGpsMaster
-    `,
-    masterParams
-  );
+  if (scopeGpId) {
+    masterParams.gpId = scopeGpId;
+    gpFilter.push('g.PK_UniqueId = @gpId');
+    histFilter.push('q.gp_id = @gpId');
+  }
+
+  const [masterCounts, histMedals] = await Promise.all([
+    query(
+      `
+      SELECT
+        (SELECT COUNT(*) FROM dbo.District d WHERE ${districtFilter.join(' AND ')}) AS totalDistricts,
+        (SELECT COUNT(*) FROM dbo.Block b WHERE ${blockFilter.join(' AND ')}) AS totalBlocks,
+        (SELECT COUNT(*) FROM dbo.GramPanchayat g WHERE ${gpFilter.join(' AND ')}) AS totalGpsMaster
+      `,
+      masterParams
+    ),
+    query(
+      `
+      SELECT
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN q.gp_id END) AS silverGps,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN q.gp_id END) AS goldGps,
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN g.FK_DistrictID END) AS districtsWithSilver,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN g.FK_DistrictID END) AS districtsWithGold,
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN g.FK_BlockID END) AS blocksWithSilver,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN g.FK_BlockID END) AS blocksWithGold
+      FROM dbo.tb_mukt_qualification_history q
+      INNER JOIN dbo.GramPanchayat g
+        ON g.PK_UniqueId = q.gp_id
+      WHERE ${histFilter.join(' AND ')}
+      `,
+      masterParams
+    ),
+  ]);
 
   const parity = overviewParity.recordset[0] || {};
   const master = masterCounts.recordset[0] || {};
+  const hist = histMedals.recordset[0] || {};
 
   return {
     reportingMonth,
@@ -459,6 +543,12 @@ async function getSummary(user, filters) {
       // Overview values win for shared card names (bronze/eligible/totals/etc.)
       ...parity,
       ...master,
+      silverGps: Number(hist.silverGps) || 0,
+      goldGps: Number(hist.goldGps) || 0,
+      districtsWithSilver: Number(hist.districtsWithSilver) || 0,
+      districtsWithGold: Number(hist.districtsWithGold) || 0,
+      blocksWithSilver: Number(hist.blocksWithSilver) || 0,
+      blocksWithGold: Number(hist.blocksWithGold) || 0,
       totalGps: master.totalGpsMaster,
       pendingAbove50: parity.pendingAbove50Gps ?? pendingBuckets.recordset[0]?.bucketAbove50,
       overviewQualifiedGps: parity.overviewQualifiedGps,
@@ -577,9 +667,9 @@ async function getRankings(user, filters) {
       MAX(pq.medal) AS previousMedal
     FROM dbo.tb_mukt_entries e
     LEFT JOIN dbo.tb_mukt_qualification_history q
-      ON q.gp_id = e.gp_id AND q.year = @qYear
+      ON q.gp_id = e.gp_id AND q.year = @qYear AND q.district_id = e.district_id
     LEFT JOIN dbo.tb_mukt_qualification_history pq
-      ON pq.gp_id = e.gp_id AND pq.year = @prevYear
+      ON pq.gp_id = e.gp_id AND pq.year = @prevYear AND pq.district_id = e.district_id
     WHERE ${lineWhere} AND e.reporting_year = @qYear
     GROUP BY e.gp_id
     ORDER BY MAX(e.district_name), MAX(e.block_name), MAX(e.gp_name)
@@ -635,19 +725,20 @@ async function getRankings(user, filters) {
       ISNULL(SUM(CASE WHEN e.reporting_month BETWEEN 1 AND @reportingMonth THEN e.poshan_pending ELSE 0 END), 0) AS poshanPending
     FROM dbo.tb_mukt_entries e
     LEFT JOIN dbo.tb_mukt_qualification_history q
-      ON q.gp_id = e.gp_id AND q.year = @qYear
+      ON q.gp_id = e.gp_id AND q.year = @qYear AND q.district_id = e.district_id
     LEFT JOIN dbo.tb_mukt_qualification_history pq
-      ON pq.gp_id = e.gp_id AND pq.year = @prevYear
+      ON pq.gp_id = e.gp_id AND pq.year = @prevYear AND pq.district_id = e.district_id
     LEFT JOIN (
       SELECT
         p.gp_id,
+        p.district_id,
         ISNULL(SUM(CASE WHEN p.reporting_month = @reportingMonth THEN p.tested_naat ELSE 0 END), 0) AS testedNaatPrevMonth,
         ISNULL(SUM(CASE WHEN p.reporting_month BETWEEN 1 AND @reportingMonth THEN p.tested_naat ELSE 0 END), 0) AS testedNaatPrevYtd
       FROM dbo.tb_mukt_entries p
       WHERE p.status = 'SUBMITTED'
         AND p.reporting_year = @prevYear
-      GROUP BY p.gp_id
-    ) prevt ON prevt.gp_id = e.gp_id
+      GROUP BY p.gp_id, p.district_id
+    ) prevt ON prevt.gp_id = e.gp_id AND prevt.district_id = e.district_id
     WHERE ${lineWhere} AND e.reporting_year = @qYear
     GROUP BY e.gp_id, e.tb_unit_name
     ORDER BY MAX(e.district_name), MAX(e.block_name), MAX(e.gp_name), e.tb_unit_name
@@ -798,10 +889,14 @@ async function exportWorkbook(user, filters) {
 
   const summarySheet = workbook.addWorksheet('Summary');
   summarySheet.addRow(['Metric', 'Value']);
-  summarySheet.addRow(['GPs qualified (Jan–reporting month)', k.qualifiedGpsYtd]);
+  summarySheet.addRow(['Total Eligible GPs', k.eligibleGps]);
+  summarySheet.addRow(['GPs Qualified', k.overviewQualifiedGps]);
+  summarySheet.addRow(['Pending GPs', k.pendingGps]);
+  summarySheet.addRow(['Tests Pending Below 50', k.pendingBelow50]);
+  summarySheet.addRow(['Tests Pending Above 50', k.pendingAbove50]);
   summarySheet.addRow(['Bronze GPs', k.bronzeGps]);
-  summarySheet.addRow(['Silver GPs', k.silverGps]);
-  summarySheet.addRow(['Gold GPs', k.goldGps]);
+  summarySheet.addRow(['Silver GPs (Prev. Years)', k.silverGps]);
+  summarySheet.addRow(['Gold GPs (Prev. Years)', k.goldGps]);
   summarySheet.addRow(['Testing pending bucket 1-10', k.bucket1to10]);
   summarySheet.addRow(['Testing pending bucket 11-20', k.bucket11to20]);
   summarySheet.addRow(['Testing pending bucket 21-30', k.bucket21to30]);

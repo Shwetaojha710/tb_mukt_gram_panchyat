@@ -22,8 +22,8 @@ const BUCKETS = ['None', '1-10', '11-20', '21-30', '31-50', 'Above 50'];
 const AWARDS = ['BRONZE', 'SILVER', 'GOLD', 'NOT_QUALIFIED'];
 
 const ACTION_TYPES = {
-  'pending-tests': { where: 'm.tests_pending > 0', defaultSort: 'testsPending' },
-  'zero-case-pending': { where: 'm.cases = 0 AND m.tests_pending > 0', defaultSort: 'testsPending' },
+  'pending-tests': { where: 'm.pending_gp = 1 AND m.tests_pending > 0', defaultSort: 'testsPending' },
+  'zero-case-pending': { where: 'm.eligible = 1 AND m.cases = 0 AND m.tests_pending > 0', defaultSort: 'testsPending' },
   'poshan-pending': { where: 'm.poshan_pending > 0', defaultSort: 'poshanPending' },
 };
 
@@ -71,11 +71,25 @@ function resolveContext(user, filters = {}, { needLevel = true } = {}) {
   let gpId = toId(filters.gpId, 'gpId');
   let divisionId = null;
 
-  if (role === 'DIVISION') divisionId = userScopeId(user.divisionId);
-  if (role === 'DISTRICT') districtId = userScopeId(user.districtId) || districtId;
+  if (role === 'DIVISION') {
+    divisionId = userScopeId(user.divisionId);
+  }
+  if (role === 'DISTRICT') {
+    const scopedDistrictId = userScopeId(user.districtId);
+    if (!scopedDistrictId) {
+      throw new AppError('No district assigned to your account', 403);
+    }
+    // Always enforce assigned district; ignore any client-supplied districtId
+    districtId = scopedDistrictId;
+  }
   if (role === 'TEHSIL' || role === 'BLOCK') {
-    districtId = userScopeId(user.districtId) || districtId;
-    blockId = userScopeId(user.blockId) || userScopeId(user.tehsilId) || blockId;
+    const scopedBlockId = userScopeId(user.blockId) || userScopeId(user.tehsilId);
+    if (!scopedBlockId) {
+      throw new AppError('No block assigned to your account', 403);
+    }
+    // Always enforce assigned district & block; ignore client overrides
+    districtId = userScopeId(user.districtId) || null;
+    blockId = scopedBlockId;
   }
 
   let level = null;
@@ -165,7 +179,9 @@ function buildGpCte(ctx) {
     prev AS (
       SELECT
         pe.gp_id,
-        ISNULL(SUM(pe.tested_naat), 0) AS tests_prev
+        MAX(pe.district_id) AS district_id,
+        MAX(pe.block_id) AS block_id,
+        ISNULL(SUM(ISNULL(pe.tested_naat, 0)), 0) AS tests_prev
       FROM dbo.tb_mukt_entries pe
       WHERE ${prevWhere
         .join(' AND ')
@@ -175,31 +191,79 @@ function buildGpCte(ctx) {
         .replace(/@toMonth/g, '@prevToMonth')}
       GROUP BY pe.gp_id
     ),
+    prev_medals AS (
+      SELECT
+        q.gp_id,
+        MAX(CASE WHEN q.medal = 'SILVER' THEN 1 ELSE 0 END) AS prev_silver,
+        MAX(CASE WHEN q.medal = 'GOLD' THEN 1 ELSE 0 END) AS prev_gold
+      FROM dbo.tb_mukt_qualification_history q
+      INNER JOIN dbo.GramPanchayat gp_m
+        ON gp_m.PK_UniqueId = q.gp_id AND ISNULL(gp_m.IsDeleted, 0) = 0
+      WHERE q.year >= 2024
+        AND q.year < @toYear
+        AND q.district_id = gp_m.FK_DistrictID
+      GROUP BY q.gp_id
+    ),
     calc AS (
       SELECT
         g.*,
         ISNULL(p.tests_prev, 0) AS tests_prev,
-        CAST(CEILING(g.population * 30 / 1000.0) AS INT) AS target,
-        CASE WHEN g.population > 0 AND g.cases * 1000 <= g.population THEN 1 ELSE 0 END AS eligible,
+        CASE WHEN g.population > 0 THEN CAST(CEILING(g.population * 30 / 1000.0) AS INT) ELSE 0 END AS target,
+        CASE WHEN g.population > 0 AND g.cases * 1000.0 <= g.population THEN 1 ELSE 0 END AS eligible,
         CASE WHEN g.consented > g.received THEN g.consented - g.received ELSE 0 END AS poshan_pending,
-        CASE WHEN q.medal IN ('BRONZE', 'SILVER', 'GOLD') THEN q.medal ELSE 'NOT_QUALIFIED' END AS award
+        CASE WHEN q.medal IN ('BRONZE', 'SILVER', 'GOLD') THEN q.medal ELSE 'NOT_QUALIFIED' END AS award,
+        ISNULL(pm.prev_silver, 0) AS prev_silver,
+        ISNULL(pm.prev_gold, 0) AS prev_gold
       FROM gp g
-      LEFT JOIN prev p ON p.gp_id = g.gp_id
+      LEFT JOIN prev p ON p.gp_id = g.gp_id AND p.district_id = g.district_id
+      LEFT JOIN prev_medals pm ON pm.gp_id = g.gp_id
       LEFT JOIN dbo.tb_mukt_qualification_history q
-        ON q.gp_id = g.gp_id AND q.year = @toYear
+        ON q.gp_id = g.gp_id AND q.year = @toYear AND q.district_id = g.district_id
     ),
     m AS (
       SELECT
         c.*,
         CASE WHEN c.eligible = 1 AND c.tests >= c.target THEN 1 ELSE 0 END AS qualified,
+        CASE WHEN c.eligible = 1 AND c.tests < c.target THEN 1 ELSE 0 END AS pending_gp,
         CASE
-          WHEN c.target > c.tests THEN CAST(ROUND(c.target - c.tests, 0) AS INT)
+          WHEN c.eligible = 1 AND c.target > c.tests THEN CAST(ROUND(c.target - c.tests, 0) AS INT)
           ELSE 0
         END AS tests_pending
       FROM calc c
     )`;
 
   return { cte, params };
+}
+
+/**
+ * Historical Silver & Gold qualification counts from previous applicable years (2024..toYear-1),
+ * strictly matched by stable DB IDs (gp_id -> GramPanchayat -> FK_DistrictID / FK_BlockID).
+ */
+function buildPrevMedalsFilter(ctx) {
+  const where = [
+    'ISNULL(g.IsDeleted, 0) = 0',
+    'q.year >= 2024',
+    'q.year < @toYear',
+    'q.district_id = g.FK_DistrictID',
+  ];
+  const params = { toYear: ctx.to.year };
+  if (ctx.divisionId) {
+    where.push('g.FK_DivisionID = @divisionId');
+    params.divisionId = ctx.divisionId;
+  }
+  if (ctx.districtId) {
+    where.push('g.FK_DistrictID = @districtId');
+    params.districtId = ctx.districtId;
+  }
+  if (ctx.blockId) {
+    where.push('g.FK_BlockID = @blockId');
+    params.blockId = ctx.blockId;
+  }
+  if (ctx.gpId) {
+    where.push('q.gp_id = @gpId');
+    params.gpId = ctx.gpId;
+  }
+  return { whereSql: where.join(' AND '), params };
 }
 
 const BUCKET_CASE = `
@@ -218,14 +282,14 @@ const AGG_COLUMNS = `
   ISNULL(SUM(m.eligible), 0) AS eligibleGps,
   ISNULL(SUM(m.qualified), 0) AS qualifiedGps,
   ISNULL(SUM(CASE WHEN m.award = 'BRONZE' THEN 1 ELSE 0 END), 0) AS bronzeGps,
-  ISNULL(SUM(CASE WHEN m.award = 'SILVER' THEN 1 ELSE 0 END), 0) AS silverGps,
-  ISNULL(SUM(CASE WHEN m.award = 'GOLD' THEN 1 ELSE 0 END), 0) AS goldGps,
-  ISNULL(SUM(CASE WHEN m.tests_pending BETWEEN 1 AND 50 THEN 1 ELSE 0 END), 0) AS pendingBelow50,
-  ISNULL(SUM(CASE WHEN m.tests_pending > 50 THEN 1 ELSE 0 END), 0) AS pendingAbove50,
-  ISNULL(SUM(CASE WHEN m.tests_pending > 0 THEN 1 ELSE 0 END), 0) AS pendingGps,
+  ISNULL(SUM(m.prev_silver), 0) AS silverGps,
+  ISNULL(SUM(m.prev_gold), 0) AS goldGps,
+  ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending BETWEEN 1 AND 50 THEN 1 ELSE 0 END), 0) AS pendingBelow50,
+  ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending > 50 THEN 1 ELSE 0 END), 0) AS pendingAbove50,
+  ISNULL(SUM(m.pending_gp), 0) AS pendingGps,
   ISNULL(SUM(m.tests_pending), 0) AS testsPending,
   ISNULL(SUM(CASE WHEN m.cases = 0 THEN 1 ELSE 0 END), 0) AS zeroCaseGps,
-  ISNULL(SUM(CASE WHEN m.cases = 0 AND m.tests_pending > 0 THEN 1 ELSE 0 END), 0) AS zeroCasePendingGps,
+  ISNULL(SUM(CASE WHEN m.eligible = 1 AND m.cases = 0 AND m.tests_pending > 0 THEN 1 ELSE 0 END), 0) AS zeroCasePendingGps,
   ISNULL(SUM(CASE WHEN m.poshan_pending > 0 THEN 1 ELSE 0 END), 0) AS poshanPendingGps,
   ISNULL(SUM(m.tests), 0) AS tests,
   ISNULL(SUM(m.tests_prev), 0) AS testsPrevYear,
@@ -307,44 +371,71 @@ function describe(ctx, names) {
 async function getSummary(user, filters) {
   const ctx = resolveContext(user, filters);
   const { cte, params } = buildGpCte(ctx);
+  const histFilter = buildPrevMedalsFilter(ctx);
 
-  const [totals, master, names] = await Promise.all([
+  const [totals, histMedals, master, names] = await Promise.all([
     query(
       `${cte}
       SELECT
         ${AGG_COLUMNS},
         COUNT(DISTINCT m.district_id) AS reportingDistricts,
         COUNT(DISTINCT m.block_id) AS reportingBlocks,
-        COUNT(DISTINCT CASE WHEN m.award = 'GOLD' THEN m.district_id END) AS districtsWithGold,
-        COUNT(DISTINCT CASE WHEN m.award = 'SILVER' THEN m.district_id END) AS districtsWithSilver,
         COUNT(DISTINCT CASE WHEN m.award = 'BRONZE' THEN m.district_id END) AS districtsWithBronze,
-        COUNT(DISTINCT CASE WHEN m.award = 'GOLD' THEN m.block_id END) AS blocksWithGold,
-        COUNT(DISTINCT CASE WHEN m.award = 'SILVER' THEN m.block_id END) AS blocksWithSilver,
         COUNT(DISTINCT CASE WHEN m.award = 'BRONZE' THEN m.block_id END) AS blocksWithBronze,
-        ISNULL(SUM(CASE WHEN m.tests_pending <= 0 THEN 1 ELSE 0 END), 0) AS bucketNone,
-        ISNULL(SUM(CASE WHEN m.tests_pending BETWEEN 1 AND 10 THEN 1 ELSE 0 END), 0) AS bucket1to10,
-        ISNULL(SUM(CASE WHEN m.tests_pending BETWEEN 11 AND 20 THEN 1 ELSE 0 END), 0) AS bucket11to20,
-        ISNULL(SUM(CASE WHEN m.tests_pending BETWEEN 21 AND 30 THEN 1 ELSE 0 END), 0) AS bucket21to30,
-        ISNULL(SUM(CASE WHEN m.tests_pending BETWEEN 31 AND 50 THEN 1 ELSE 0 END), 0) AS bucket31to50
+        ISNULL(SUM(CASE WHEN m.eligible = 1 AND m.qualified = 1 THEN 1 ELSE 0 END), 0) AS bucketNone,
+        ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending BETWEEN 1 AND 10 THEN 1 ELSE 0 END), 0) AS bucket1to10,
+        ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending BETWEEN 11 AND 20 THEN 1 ELSE 0 END), 0) AS bucket11to20,
+        ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending BETWEEN 21 AND 30 THEN 1 ELSE 0 END), 0) AS bucket21to30,
+        ISNULL(SUM(CASE WHEN m.pending_gp = 1 AND m.tests_pending BETWEEN 31 AND 50 THEN 1 ELSE 0 END), 0) AS bucket31to50
       FROM m
       `,
       params
+    ),
+    query(
+      `
+      SELECT
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN q.gp_id END) AS silverGps,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN q.gp_id END) AS goldGps,
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN g.FK_DistrictID END) AS districtsWithSilver,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN g.FK_DistrictID END) AS districtsWithGold,
+        COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN g.FK_BlockID END) AS blocksWithSilver,
+        COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN g.FK_BlockID END) AS blocksWithGold
+      FROM dbo.tb_mukt_qualification_history q
+      INNER JOIN dbo.GramPanchayat g
+        ON g.PK_UniqueId = q.gp_id
+      WHERE ${histFilter.whereSql}
+      `,
+      histFilter.params
     ),
     getMasterTotals(ctx),
     getScopeNames(ctx),
   ]);
 
   const t = totals.recordset[0];
+  const h = histMedals.recordset[0] || {};
   const {
     bucketNone, bucket1to10, bucket11to20, bucket21to30, bucket31to50,
     ...kpis
   } = t;
+  const silverGps = Number(h.silverGps) || 0;
+  const goldGps = Number(h.goldGps) || 0;
+  const bronzeGps = Number(t.bronzeGps) || 0;
+  const notQualifiedAward = Math.max(0, (Number(t.reportingGps) || 0) - bronzeGps);
   const bucketCounts = [bucketNone, bucket1to10, bucket11to20, bucket21to30, bucket31to50, t.pendingAbove50];
-  const awardCounts = [t.bronzeGps, t.silverGps, t.goldGps, t.reportingGps - t.bronzeGps - t.silverGps - t.goldGps];
+  const awardCounts = [bronzeGps, silverGps, goldGps, notQualifiedAward];
 
   return {
     ...describe(ctx, names),
-    kpis: { ...master, ...kpis },
+    kpis: {
+      ...master,
+      ...kpis,
+      silverGps,
+      goldGps,
+      districtsWithSilver: Number(h.districtsWithSilver) || 0,
+      districtsWithGold: Number(h.districtsWithGold) || 0,
+      blocksWithSilver: Number(h.blocksWithSilver) || 0,
+      blocksWithGold: Number(h.blocksWithGold) || 0,
+    },
     buckets: BUCKETS.map((bucket, i) => ({ bucket, count: Number(bucketCounts[i]) || 0 })),
     awards: AWARDS.map((award, i) => ({ award, count: Number(awardCounts[i]) || 0 })),
   };
@@ -357,6 +448,7 @@ async function getSummary(user, filters) {
 async function getDrilldown(user, filters) {
   const ctx = resolveContext(user, filters);
   const { cte, params } = buildGpCte(ctx);
+  const histFilter = buildPrevMedalsFilter(ctx);
   const names = await getScopeNames(ctx);
   let rows;
 
@@ -369,6 +461,16 @@ async function getDrilldown(user, filters) {
       agg AS (
         SELECT m.district_id AS id, COUNT(DISTINCT m.block_id) AS reportingBlocks, ${AGG_COLUMNS}
         FROM m GROUP BY m.district_id
+      ),
+      hist AS (
+        SELECT
+          g.FK_DistrictID AS id,
+          COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN q.gp_id END) AS histSilverGps,
+          COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN q.gp_id END) AS histGoldGps
+        FROM dbo.tb_mukt_qualification_history q
+        INNER JOIN dbo.GramPanchayat g ON g.PK_UniqueId = q.gp_id
+        WHERE ${histFilter.whereSql}
+        GROUP BY g.FK_DistrictID
       )
       SELECT
         d.PK_UniqueID AS id,
@@ -377,11 +479,14 @@ async function getDrilldown(user, filters) {
           WHERE b.FK_DistrictID = d.PK_UniqueID AND ISNULL(b.IsDeleted, 0) = 0) AS totalBlocks,
         (SELECT COUNT(*) FROM dbo.GramPanchayat g
           WHERE g.FK_DistrictID = d.PK_UniqueID AND ISNULL(g.IsDeleted, 0) = 0) AS totalGps,
-        a.*
+        a.*,
+        ISNULL(h.histSilverGps, 0) AS histSilverGps,
+        ISNULL(h.histGoldGps, 0) AS histGoldGps
       FROM dbo.District d
       LEFT JOIN agg a ON a.id = d.PK_UniqueID
+      LEFT JOIN hist h ON h.id = d.PK_UniqueID
       WHERE ${where.join(' AND ')}
-      ORDER BY d.DistrictName
+      ORDER BY d.DistrictName ASC
       `,
       params
     );
@@ -394,17 +499,30 @@ async function getDrilldown(user, filters) {
       agg AS (
         SELECT m.block_id AS id, ${AGG_COLUMNS}
         FROM m GROUP BY m.block_id
+      ),
+      hist AS (
+        SELECT
+          g.FK_BlockID AS id,
+          COUNT(DISTINCT CASE WHEN q.medal = 'SILVER' THEN q.gp_id END) AS histSilverGps,
+          COUNT(DISTINCT CASE WHEN q.medal = 'GOLD' THEN q.gp_id END) AS histGoldGps
+        FROM dbo.tb_mukt_qualification_history q
+        INNER JOIN dbo.GramPanchayat g ON g.PK_UniqueId = q.gp_id
+        WHERE ${histFilter.whereSql}
+        GROUP BY g.FK_BlockID
       )
       SELECT
         b.PK_UniqueID AS id,
         b.BlockName AS name,
         (SELECT COUNT(*) FROM dbo.GramPanchayat g
           WHERE g.FK_BlockID = b.PK_UniqueID AND ISNULL(g.IsDeleted, 0) = 0) AS totalGps,
-        a.*
+        a.*,
+        ISNULL(h.histSilverGps, 0) AS histSilverGps,
+        ISNULL(h.histGoldGps, 0) AS histGoldGps
       FROM dbo.Block b
       LEFT JOIN agg a ON a.id = b.PK_UniqueID
+      LEFT JOIN hist h ON h.id = b.PK_UniqueID
       WHERE ${where.join(' AND ')}
-      ORDER BY b.BlockName
+      ORDER BY b.BlockName ASC
       `,
       params
     );
@@ -422,15 +540,18 @@ async function getDrilldown(user, filters) {
         m.target,
         m.eligible,
         m.qualified,
+        m.pending_gp AS pendingGp,
         m.award,
+        m.prev_silver AS prevSilver,
+        m.prev_gold AS prevGold,
         m.tests_pending AS testsPending,
         ${BUCKET_CASE} AS bucket,
         CASE WHEN m.cases = 0 THEN 1 ELSE 0 END AS zeroCase,
-        CASE WHEN m.cases = 0 AND m.tests_pending > 0 THEN 1 ELSE 0 END AS zeroCasePending,
+        CASE WHEN m.eligible = 1 AND m.cases = 0 AND m.tests_pending > 0 THEN 1 ELSE 0 END AS zeroCasePending,
         m.consented,
         m.poshan_pending AS poshanPending
       FROM m
-      ORDER BY m.gp_name
+      ORDER BY m.gp_name ASC
       `,
       params
     );
@@ -457,10 +578,12 @@ function groupRow(r) {
     reportingGps: num(r.reportingGps),
     eligibleGps: num(r.eligibleGps),
     qualifiedGps,
+    pendingGps: num(r.pendingGps),
     qualifiedPct: totalGps > 0 ? Math.round((qualifiedGps * 1000) / totalGps) / 10 : 0,
     bronzeGps: num(r.bronzeGps),
-    silverGps: num(r.silverGps),
-    goldGps: num(r.goldGps),
+    silverGps: r.histSilverGps !== undefined ? num(r.histSilverGps) : num(r.silverGps),
+    goldGps: r.histGoldGps !== undefined ? num(r.histGoldGps) : num(r.goldGps),
+    pendingBelow50: num(r.pendingBelow50),
     pendingAbove50: num(r.pendingAbove50),
     zeroCaseGps: num(r.zeroCaseGps),
     zeroCasePendingGps: num(r.zeroCasePendingGps),
@@ -602,6 +725,7 @@ async function exportWorkbook(user, filters = {}) {
       ['Reporting GPs', k.reportingGps],
       ['Total Eligible GPs', k.eligibleGps],
       ['GPs Qualified', k.qualifiedGps],
+      ['Pending GPs', k.pendingGps],
       ['Bronze GPs', k.bronzeGps],
       ['Silver GPs', k.silverGps],
       ['Gold GPs', k.goldGps],

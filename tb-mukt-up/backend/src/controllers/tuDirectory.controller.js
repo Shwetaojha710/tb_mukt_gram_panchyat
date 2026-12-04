@@ -33,4 +33,39 @@ async function districtDetail(req, res, next) {
   }
 }
 
-module.exports = { meta, summary, districtDetail };
+async function yearData(req, res, next) {
+  try {
+    const data = await tuDirectory.getYearData(req.user, {
+      year: req.query.year,
+      sheet: req.query.sheet,
+      q: req.query.q,
+    });
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function exportYearData(req, res, next) {
+  try {
+    const buffer = await tuDirectory.exportYearDataWorkbook(req.user, {
+      year: req.query.year,
+      sheet: req.query.sheet,
+      q: req.query.q,
+    });
+    const year = Number(req.query.year) || 2025;
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="tbmp-year-data-${year}.xlsx"`
+    );
+    res.send(Buffer.from(buffer));
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { meta, summary, districtDetail, yearData, exportYearData };

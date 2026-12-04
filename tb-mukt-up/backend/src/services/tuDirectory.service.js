@@ -1,12 +1,84 @@
 const fs = require('fs');
 const path = require('path');
+const ExcelJS = require('exceljs');
 const { query } = require('../config/db');
 const { AppError } = require('../middleware/errorHandler');
 
 const DATA_DIR = path.join(__dirname, '..', '..', 'data', 'tu-directory');
+const YEAR_DATA_FILE = path.join(__dirname, '..', '..', 'data', 'tbmp-year-data.json');
 const ALLOWED_YEARS = [2024, 2025, 2026];
+const TBMP_YEARS = [2025, 2024, 2023];
 
 const cache = new Map();
+let yearBooksCache = null;
+
+/** Canonical district key for matching dbo.District names to Excel sheet names (without changing stored names). */
+const DISTRICT_ALIASES = {
+  ambedkarngar: 'ambedkarnagar',
+  ambedkarnagar: 'ambedkarnagar',
+  amroha: 'amroha',
+  jpnagar: 'amroha',
+  jyotibaphulenagar: 'amroha',
+  badaun: 'budaun',
+  budaun: 'budaun',
+  bagpat: 'baghpat',
+  baghpat: 'baghpat',
+  bhadohi: 'bhadohi',
+  santravidasnagar: 'bhadohi',
+  bulandsahar: 'bulandshahr',
+  bulandshahar: 'bulandshahr',
+  bulandshahr: 'bulandshahr',
+  farukhabad: 'farrukhabad',
+  farrukhabad: 'farrukhabad',
+  gbnagar: 'gautambuddhanagar',
+  gautambudhnagar: 'gautambuddhanagar',
+  gautambuddhanagar: 'gautambuddhanagar',
+  harpur: 'hapur',
+  hapur: 'hapur',
+  kasganj: 'kasganj',
+  kanshiramnagar: 'kasganj',
+  kheri: 'lakhimpurkheri',
+  lakhimpurkheri: 'lakhimpurkheri',
+  raibareily: 'raebareli',
+  raebareli: 'raebareli',
+  santkabirnagar: 'santkabirnagar',
+  shrawasti: 'shravasti',
+  shravasti: 'shravasti',
+};
+
+function districtKey(name) {
+  const clean = String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z]/g, '');
+  return DISTRICT_ALIASES[clean] || clean;
+}
+
+function loadYearBooks() {
+  if (yearBooksCache) return yearBooksCache;
+  if (!fs.existsSync(YEAR_DATA_FILE)) return [];
+  yearBooksCache = JSON.parse(fs.readFileSync(YEAR_DATA_FILE, 'utf8'));
+  return yearBooksCache;
+}
+
+function isTotalRow(row) {
+  return (row || []).some((cell) => {
+    const t = String(cell ?? '').trim().toLowerCase();
+    return t === 'uttar pradesh' || t.startsWith('total');
+  });
+}
+
+function findDistrictCol(headers = []) {
+  const idx = headers.findIndex((h) => {
+    const l = String(h || '').trim().toLowerCase();
+    return (
+      (l.includes('district') && !l.includes('panchayat') && !l.includes('claim')) ||
+      l === 'name of district' ||
+      l === 'name of the district' ||
+      l === 'district name'
+    );
+  });
+  return idx >= 0 ? idx : 1;
+}
 
 function listAvailableYears() {
   if (!fs.existsSync(DATA_DIR)) return [];
@@ -39,18 +111,20 @@ function loadYear(year) {
 async function resolveScopedDistrictName(user) {
   const role = String(user?.role || '').toUpperCase();
   if (!['DISTRICT', 'TEHSIL', 'BLOCK'].includes(role)) return null;
-  if (user.districtName) return String(user.districtName).trim() || null;
   const districtId = Number(user.districtId);
-  if (!Number.isFinite(districtId) || districtId <= 0) return null;
-  const res = await query(
-    `
-    SELECT TOP 1 DistrictName AS name
-    FROM dbo.District
-    WHERE PK_UniqueID = @districtId AND ISNULL(IsDeleted, 0) = 0
-    `,
-    { districtId }
-  );
-  return res.recordset[0]?.name || null;
+  if (Number.isFinite(districtId) && districtId > 0) {
+    const res = await query(
+      `
+      SELECT TOP 1 DistrictName AS name
+      FROM dbo.District
+      WHERE PK_UniqueID = @districtId AND ISNULL(IsDeleted, 0) = 0
+      `,
+      { districtId }
+    );
+    if (res.recordset[0]?.name) return res.recordset[0].name;
+  }
+  if (user.districtName) return String(user.districtName).trim() || null;
+  throw new AppError('No district assigned to your account', 403);
 }
 
 function filterDistricts(districts, scopedName, districtFilter) {
@@ -141,9 +215,102 @@ async function getDistrictDetail(user, { year, district } = {}) {
   };
 }
 
+/**
+ * Year-wise TBMP Data (2023, 2024, 2025) with strict year separation,
+ * alphabetical district sorting, and backend role-based district scoping.
+ */
+async function getYearData(user, { year, sheet, q } = {}) {
+  const books = loadYearBooks();
+  const availableYears = books.map((b) => b.year).sort((a, b) => b - a);
+  const requestedYear = year != null && year !== '' ? Number(year) : availableYears[0] || 2025;
+  if (!TBMP_YEARS.includes(requestedYear)) {
+    throw new AppError(`Year must be one of ${TBMP_YEARS.join(', ')}`, 400);
+  }
+
+  const book = books.find((b) => b.year === requestedYear);
+  if (!book) {
+    return {
+      year: requestedYear,
+      label: `TBMP Data ${requestedYear}`,
+      availableYears,
+      scopedDistrict: await resolveScopedDistrictName(user),
+      sheets: [],
+      sheetIndex: 0,
+      sheet: null,
+    };
+  }
+
+  const scopedDistrict = await resolveScopedDistrictName(user);
+  const sheetsMeta = book.sheets.map((s, idx) => ({ index: idx, name: s.name, title: s.title }));
+  const defaultIdx = book.sheets.findIndex((s) => s.name === 'Final Sheet of Qualified GP');
+  const rawIdx = sheet != null && sheet !== '' ? Number(sheet) : defaultIdx >= 0 ? defaultIdx : 0;
+  const sheetIndex = Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < book.sheets.length ? rawIdx : 0;
+  const srcSheet = book.sheets[sheetIndex];
+  const dCol = findDistrictCol(srcSheet.headers);
+
+  let rows = srcSheet.rows.map((r) => r.slice());
+  if (scopedDistrict) {
+    const targetKey = districtKey(scopedDistrict);
+    rows = rows.filter((r) => !isTotalRow(r) && districtKey(r[dCol]) === targetKey);
+  }
+
+  const search = String(q || '').trim().toLowerCase();
+  if (search) {
+    rows = rows.filter((r) => r.some((cell) => String(cell ?? '').toLowerCase().includes(search)));
+  }
+
+  // Keep total row(s) at top and ensure remaining district rows are sorted alphabetically
+  const totals = rows.filter((r) => isTotalRow(r));
+  const districts = rows
+    .filter((r) => !isTotalRow(r))
+    .sort((a, b) =>
+      String(a[dCol] ?? '')
+        .trim()
+        .localeCompare(String(b[dCol] ?? '').trim(), 'en', { sensitivity: 'base' })
+    );
+  districts.forEach((r, idx) => {
+    r[0] = idx + 1;
+  });
+
+  return {
+    year: book.year,
+    label: book.label,
+    availableYears,
+    scopedDistrict,
+    sheets: sheetsMeta,
+    sheetIndex,
+    sheet: {
+      name: srcSheet.name,
+      title: srcSheet.title,
+      headers: srcSheet.headers,
+      rows: [...totals, ...districts],
+    },
+  };
+}
+
+async function exportYearDataWorkbook(user, { year, sheet, q } = {}) {
+  const data = await getYearData(user, { year, sheet, q });
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'TB Mukt UP';
+  wb.created = new Date();
+
+  const sheetTitle = `TBMP ${data.year}`.slice(0, 31);
+  const ws = wb.addWorksheet(sheetTitle);
+  const s = data.sheet;
+  if (s) {
+    ws.addRow(s.headers);
+    ws.getRow(1).font = { bold: true };
+    (s.rows || []).forEach((r) => ws.addRow(r));
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+  }
+  return wb.xlsx.writeBuffer();
+}
+
 module.exports = {
   getMeta,
   getSummary,
   getDistrictDetail,
+  getYearData,
+  exportYearDataWorkbook,
   ALLOWED_YEARS,
 };

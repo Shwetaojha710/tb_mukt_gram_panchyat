@@ -10,5 +10,7 @@ router.use(authorize('STATE', 'DIVISION', 'DISTRICT', 'TEHSIL', 'BLOCK'));
 router.get('/meta', ctrl.meta);
 router.get('/summary', ctrl.summary);
 router.get('/district', ctrl.districtDetail);
+router.get('/year-data', ctrl.yearData);
+router.get('/year-data/export', ctrl.exportYearData);
 
 module.exports = router;

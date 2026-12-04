@@ -418,26 +418,6 @@
         <span>Poshan Potli Pending</span>
         <strong>{{ fmt(s.kpis.poshanPendingGps) }}</strong>
       </div>
-      <div class="stat-card">
-        <span>Presumptive tests (YTD)</span>
-        <strong>{{ fmt(s.kpis.testedNaatYtd) }}</strong>
-      </div>
-      <div class="stat-card">
-        <span>Prev. year tests (YTD)</span>
-        <strong>{{ fmt(s.kpis.testedNaatPrevYtd) }}</strong>
-      </div>
-      <div class="stat-card bronze">
-        <span>Prev. year Bronze</span>
-        <strong>{{ fmt(s.kpis.prevBronzeGps) }}</strong>
-      </div>
-      <div class="stat-card silver">
-        <span>Prev. year Silver</span>
-        <strong>{{ fmt(s.kpis.prevSilverGps) }}</strong>
-      </div>
-      <div class="stat-card gold">
-        <span>Prev. year Gold</span>
-        <strong>{{ fmt(s.kpis.prevGoldGps) }}</strong>
-      </div>
     </div>
 
     <div class="panel">
@@ -445,7 +425,7 @@
         <div>
           <h2>District line list ->
             <span>
-          {{ rankings?.tbUnitGpLineList?.[0]?.districtName || 'District' }}
+          {{ rankings?.tbUnitGpLineList?.[0]?.districtName || locMeta.districtName || 'District' }}
         </span>
           </h2>
           <p class="subhint">Scroll only inside this table · Block / GP stay sticky on the left</p>
@@ -718,26 +698,6 @@
       <div class="stat-card warn">
         <span>Poshan Potli Pending</span>
         <strong>{{ fmt(s.kpis.poshanPendingGps) }}</strong>
-      </div>
-      <div class="stat-card">
-        <span>Presumptive tests (YTD)</span>
-        <strong>{{ fmt(s.kpis.testedNaatYtd) }}</strong>
-      </div>
-      <div class="stat-card">
-        <span>Prev. year tests (YTD)</span>
-        <strong>{{ fmt(s.kpis.testedNaatPrevYtd) }}</strong>
-      </div>
-      <div class="stat-card bronze">
-        <span>Prev. year Bronze</span>
-        <strong>{{ fmt(s.kpis.prevBronzeGps) }}</strong>
-      </div>
-      <div class="stat-card silver">
-        <span>Prev. year Silver</span>
-        <strong>{{ fmt(s.kpis.prevSilverGps) }}</strong>
-      </div>
-      <div class="stat-card gold">
-        <span>Prev. year Gold</span>
-        <strong>{{ fmt(s.kpis.prevGoldGps) }}</strong>
       </div>
     </div>
 
