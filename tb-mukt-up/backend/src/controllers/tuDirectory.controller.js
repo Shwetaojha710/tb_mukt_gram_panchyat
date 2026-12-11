@@ -39,6 +39,7 @@ async function yearData(req, res, next) {
       year: req.query.year,
       sheet: req.query.sheet,
       q: req.query.q,
+      district: req.query.district,
     });
     res.json({ success: true, data });
   } catch (err) {

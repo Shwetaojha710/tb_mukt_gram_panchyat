@@ -40,6 +40,8 @@ export interface TbmpYearSheet {
   title: string | null;
   headers: string[];
   rows: TbmpCell[][];
+  /** dbo.District ID for each row (null for total / unmatched rows). */
+  districtIds?: (number | null)[];
 }
 
 export interface TbmpYearSheetMeta {
@@ -81,10 +83,11 @@ export class TuDirectoryService {
     );
   }
 
-  yearData(year: number, sheet?: number, q?: string) {
+  yearData(year: number, sheet?: number, q?: string, district?: string | null) {
     const qs = new URLSearchParams({ year: String(year) });
     if (sheet != null) qs.set('sheet', String(sheet));
     if (q?.trim()) qs.set('q', q.trim());
+    if (district?.trim()) qs.set('district', district.trim());
     return this.api.get<{ success: boolean; data: TbmpYearDataResponse }>(
       `/tu-directory/year-data?${qs.toString()}`
     );

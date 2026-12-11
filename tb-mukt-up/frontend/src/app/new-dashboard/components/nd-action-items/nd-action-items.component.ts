@@ -45,7 +45,7 @@ const DISTRICT: NdColumn = { key: 'districtName', label: 'District' };
 })
 export class NdActionItemsComponent implements OnChanges {
   @Input({ required: true }) filters!: NdFilters;
-  @Input() types: NdActionType[] = ['pending-tests', 'zero-case-pending', 'poshan-pending'];
+  @Input() types: NdActionType[] = ['qualified', 'pending-tests', 'zero-case-pending', 'poshan-pending'];
   @Input() showDistrict = true;
   @Input() numbered = true;
 
@@ -55,11 +55,29 @@ export class NdActionItemsComponent implements OnChanges {
   private api = inject(NewDashboardService);
   private lists: ActionList[] = [
     this.createList(
+      'qualified',
+      'Qualified Gram Panchayats',
+      'Eligible GPs that completed ≥ 30 presumptive tests per 1,000 population',
+      'No GP has qualified for the selected filters.',
+      'gpName',
+      'asc',
+      [
+        GP,
+        BLOCK,
+        DISTRICT,
+        { key: 'population', label: 'Population', type: 'num' },
+        { key: 'tests', label: 'Presumptive tests', type: 'num' },
+        { key: 'cases', label: 'TB cases', type: 'num' },
+        { key: 'award', label: 'Award' },
+      ]
+    ),
+    this.createList(
       'pending-tests',
       'GPs with the highest pending presumptive tests',
       'Tests still needed to reach 30 per 1,000 population',
       'No GP has presumptive tests pending for the selected filters.',
       'testsPending',
+      'desc',
       [
         GP,
         BLOCK,
@@ -75,6 +93,7 @@ export class NdActionItemsComponent implements OnChanges {
       'Highest under-testing risk · Cases in period = 0',
       'No zero-case GP has tests pending for the selected filters.',
       'testsPending',
+      'desc',
       [
         GP,
         BLOCK,
@@ -90,6 +109,7 @@ export class NdActionItemsComponent implements OnChanges {
       'Nutrition support gap for diagnosed patients',
       'No GP has Poshan Potli pending for the selected filters.',
       'poshanPending',
+      'desc',
       [
         GP,
         BLOCK,
@@ -162,6 +182,7 @@ export class NdActionItemsComponent implements OnChanges {
     hint: string,
     emptyText: string,
     sortBy: string,
+    sortDir: 'asc' | 'desc',
     allColumns: NdColumn[]
   ): ActionList {
     const list: ActionList = {
@@ -177,7 +198,7 @@ export class NdActionItemsComponent implements OnChanges {
       exporting: false,
       error: '',
       resetKey: 0,
-      query: { page: 1, pageSize: 10, search: '', sortBy, sortDir: 'desc' },
+      query: { page: 1, pageSize: 10, search: '', sortBy, sortDir },
       load$: new Subject<void>(),
     };
 

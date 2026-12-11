@@ -25,6 +25,8 @@ import { NdChartComponent } from './components/nd-chart/nd-chart.component';
 import { NdFiltersComponent } from './components/nd-filters/nd-filters.component';
 import { NdDataTableComponent } from './components/nd-data-table/nd-data-table.component';
 import { NdActionItemsComponent } from './components/nd-action-items/nd-action-items.component';
+import { NdTbmpYearComponent } from './components/nd-tbmp-year/nd-tbmp-year.component';
+import { NdMedalProgressionComponent } from './components/nd-medal-progression/nd-medal-progression.component';
 import { buildNewDashboardWorkbook } from './nd-export.util';
 
 interface BarChart {
@@ -63,7 +65,6 @@ const GROUP_COLUMNS: NdColumn[] = [
   num('qualifiedGps', 'Qualified GPs'),
   { key: 'qualifiedPct', label: '% Qualified', type: 'pct' },
   num('tests', 'Presumptive tests'),
-  num('testsPrevYear', 'Prev. year tests'),
   num('pendingAbove50', 'Pending Above 50'),
   num('zeroCaseGps', '0-Case GPs'),
   num('zeroCasePendingGps', '0-Case GPs but test pending'),
@@ -81,7 +82,6 @@ const DRILL_COLUMNS: Record<NdLevel, NdColumn[]> = {
     { key: 'name', label: 'GP name' },
     num('population', 'Population'),
     num('tests', 'Presumptive tests'),
-    num('testsPrevYear', 'Prev. year tests'),
     { key: 'eligible', label: 'Eligible', type: 'yesno' },
     { key: 'qualified', label: 'Qualified', type: 'yesno' },
     intCol('testsPending', 'No. of tests pending to qualify'),
@@ -105,6 +105,8 @@ const DRILL_COLUMNS: Record<NdLevel, NdColumn[]> = {
     NdFiltersComponent,
     NdDataTableComponent,
     NdActionItemsComponent,
+    NdTbmpYearComponent,
+    NdMedalProgressionComponent,
   ],
   templateUrl: './new-dashboard.component.html',
   styleUrl: './new-dashboard.component.scss',
@@ -115,6 +117,7 @@ export class NewDashboardComponent implements OnInit {
   /** Bronze, Silver, Gold, Not qualified — bars are labelled on the axis as well */
   readonly awardColors = ['#a85a24', '#8795a1', '#c99700', '#3f6f94'];
   readonly poshanOnly: NdActionType[] = ['poshan-pending'];
+  readonly qualifiedOnly: NdActionType[] = ['qualified'];
 
   views: NdView[] = ['overview', 'actions'];
   view: NdView = 'overview';

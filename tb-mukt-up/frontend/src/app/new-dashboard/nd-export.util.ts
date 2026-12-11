@@ -17,13 +17,19 @@ async function fetchAllActions(
   let total = Infinity;
   const rows: any[] = [];
   while (rows.length < total) {
+    const sortBy =
+      type === 'qualified'
+        ? 'gpName'
+        : type === 'poshan-pending'
+          ? 'poshanPending'
+          : 'testsPending';
     const res = await firstValueFrom(
       api.actions(type, filters, {
         page,
         pageSize,
         search: '',
-        sortBy: type === 'poshan-pending' ? 'poshanPending' : 'testsPending',
-        sortDir: 'desc',
+        sortBy,
+        sortDir: type === 'qualified' ? 'asc' : 'desc',
       })
     );
     const data = res.data;
@@ -44,13 +50,14 @@ export async function buildNewDashboardWorkbook(
   filters: NdFilters,
   cached?: { summary: NdSummary | null; drilldown: NdDrilldown | null }
 ): Promise<Blob> {
-  const [summaryRes, drillRes, pending, zeroCase, poshan] = await Promise.all([
+  const [summaryRes, drillRes, qualified, pending, zeroCase, poshan] = await Promise.all([
     cached?.summary
       ? Promise.resolve({ data: cached.summary })
       : firstValueFrom(api.summary(level, filters)),
     cached?.drilldown
       ? Promise.resolve({ data: cached.drilldown })
       : firstValueFrom(api.drilldown(level, filters)),
+    fetchAllActions(api, 'qualified', filters),
     fetchAllActions(api, 'pending-tests', filters),
     fetchAllActions(api, 'zero-case-pending', filters),
     fetchAllActions(api, 'poshan-pending', filters),
@@ -193,6 +200,22 @@ export async function buildNewDashboardWorkbook(
     r.poshanPending,
   ];
 
+  XLSX.utils.book_append_sheet(
+    wb,
+    sheetFromAoA([
+      ['GP Name', 'Block', 'District', 'Population', 'Tests', 'Cases', 'Award'],
+      ...qualified.map((r) => [
+        r.gpName,
+        r.blockName,
+        r.districtName,
+        r.population,
+        r.tests,
+        r.cases,
+        r.award || '',
+      ]),
+    ]),
+    'Qualified GPs'
+  );
   XLSX.utils.book_append_sheet(
     wb,
     sheetFromAoA([actionHeaders, ...pending.map(mapAction)]),

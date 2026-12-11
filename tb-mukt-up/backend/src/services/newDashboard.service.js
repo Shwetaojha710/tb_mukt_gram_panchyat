@@ -22,6 +22,7 @@ const BUCKETS = ['None', '1-10', '11-20', '21-30', '31-50', 'Above 50'];
 const AWARDS = ['BRONZE', 'SILVER', 'GOLD', 'NOT_QUALIFIED'];
 
 const ACTION_TYPES = {
+  qualified: { where: 'm.qualified = 1', defaultSort: 'gpName' },
   'pending-tests': { where: 'm.pending_gp = 1 AND m.tests_pending > 0', defaultSort: 'testsPending' },
   'zero-case-pending': { where: 'm.eligible = 1 AND m.cases = 0 AND m.tests_pending > 0', defaultSort: 'testsPending' },
   'poshan-pending': { where: 'm.poshan_pending > 0', defaultSort: 'poshanPending' },
@@ -633,6 +634,8 @@ async function getActions(user, filters) {
       m.population,
       m.tests,
       m.cases,
+      m.qualified,
+      m.award,
       m.tests_pending AS testsPending,
       ${BUCKET_CASE} AS bucket,
       m.consented,
@@ -661,13 +664,14 @@ async function getActions(user, filters) {
 
 /** Full action list for Excel export (no tight page cap). */
 async function getActionsForExport(user, filters, type) {
+  const def = ACTION_TYPES[type];
   return getActions(user, {
     ...filters,
     type,
     page: 1,
     pageSize: 50000,
-    sortBy: ACTION_TYPES[type]?.defaultSort || 'testsPending',
-    sortDir: 'desc',
+    sortBy: def?.defaultSort || 'testsPending',
+    sortDir: def?.defaultSort === 'gpName' ? 'asc' : 'desc',
     search: '',
   });
 }
@@ -696,9 +700,10 @@ async function exportWorkbook(user, filters = {}) {
       (ctxPreview.blockId ? 'block' : ctxPreview.districtId ? 'district' : 'state'),
   };
 
-  const [summary, drilldown, pending, zeroCase, poshan] = await Promise.all([
+  const [summary, drilldown, qualified, pending, zeroCase, poshan] = await Promise.all([
     getSummary(user, exportFilters),
     getDrilldown(user, exportFilters),
+    getActionsForExport(user, exportFilters, 'qualified'),
     getActionsForExport(user, exportFilters, 'pending-tests'),
     getActionsForExport(user, exportFilters, 'zero-case-pending'),
     getActionsForExport(user, exportFilters, 'poshan-pending'),
@@ -837,6 +842,20 @@ async function exportWorkbook(user, filters = {}) {
     r.poshanPending,
   ];
 
+  addSheet(
+    workbook,
+    'Qualified GPs',
+    ['GP Name', 'Block', 'District', 'Population', 'Tests', 'Cases', 'Award'],
+    (qualified.rows || []).map((r) => [
+      r.gpName,
+      r.blockName,
+      r.districtName,
+      r.population,
+      r.tests,
+      r.cases,
+      r.award || '',
+    ])
+  );
   addSheet(workbook, 'Pending Tests', actionHeaders, (pending.rows || []).map(mapAction));
   addSheet(workbook, 'Zero Case Pending', actionHeaders, (zeroCase.rows || []).map(mapAction));
   addSheet(workbook, 'Poshan Pending', actionHeaders, (poshan.rows || []).map(mapAction));
@@ -844,9 +863,182 @@ async function exportWorkbook(user, filters = {}) {
   return workbook.xlsx.writeBuffer();
 }
 
+/**
+ * Previous-year qualified GPs + consecutive-year medal progression for a district.
+ *
+ * Medal rule (same as calculations.nextMedal / TB Mukt certification):
+ *   1 consecutive year  → Bronze
+ *   2 consecutive years → Silver
+ *   3+ consecutive years → Gold
+ *
+ * Example for year=2025:
+ *   - GPs qualified in 2024 appear in previousYearRows (their 2024 medal, usually Bronze on first year)
+ *   - If also qualified in 2025, currentMedal becomes Silver (2nd year) or Gold (3rd if 2023+2024+2025)
+ */
+async function getMedalProgression(user, filters = {}) {
+  const ctx = resolveContext(user, filters, { needLevel: false });
+  if (!ctx.districtId) {
+    throw new AppError('districtId is required to list previous-year qualified GPs', 400);
+  }
+
+  const year = Number(filters.year) || ctx.to.year || new Date().getFullYear();
+  const prevYear = year - 1;
+  // History window used for consecutive count (TBMP years + current)
+  const historyFrom = Math.min(2023, prevYear);
+  const historyTo = year;
+
+  const params = {
+    districtId: ctx.districtId,
+    year,
+    prevYear,
+    historyFrom,
+    historyTo,
+  };
+  if (ctx.blockId) {
+    params.blockId = ctx.blockId;
+  }
+
+  const blockFilter = ctx.blockId ? 'AND g.FK_BlockID = @blockId' : '';
+
+  const result = await query(
+    `
+    WITH hist AS (
+      SELECT
+        q.gp_id,
+        MAX(q.gp_name) AS gp_name,
+        MAX(g.FK_BlockID) AS block_id,
+        MAX(b.BlockName) AS block_name,
+        MAX(d.DistrictName) AS district_name,
+        MAX(CASE WHEN q.year = 2023 AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS q2023,
+        MAX(CASE WHEN q.year = 2024 AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS q2024,
+        MAX(CASE WHEN q.year = 2025 AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS q2025,
+        MAX(CASE WHEN q.year = 2026 AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS q2026,
+        MAX(CASE WHEN q.year = @prevYear THEN q.medal END) AS prevMedal,
+        MAX(CASE WHEN q.year = @year THEN q.medal END) AS yearMedal,
+        MAX(CASE WHEN q.year = @prevYear AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS prevQualified,
+        MAX(CASE WHEN q.year = @year AND q.medal IN ('BRONZE','SILVER','GOLD') THEN 1 ELSE 0 END) AS yearQualified
+      FROM dbo.tb_mukt_qualification_history q
+      INNER JOIN dbo.GramPanchayat g
+        ON g.PK_UniqueId = q.gp_id AND ISNULL(g.IsDeleted, 0) = 0
+      INNER JOIN dbo.District d
+        ON d.PK_UniqueID = g.FK_DistrictID AND ISNULL(d.IsDeleted, 0) = 0
+      LEFT JOIN dbo.Block b
+        ON b.PK_UniqueID = g.FK_BlockID AND ISNULL(b.IsDeleted, 0) = 0
+      WHERE g.FK_DistrictID = @districtId
+        AND q.district_id = g.FK_DistrictID
+        AND q.year BETWEEN @historyFrom AND @historyTo
+        ${blockFilter}
+      GROUP BY q.gp_id
+    )
+    SELECT *
+    FROM hist
+    WHERE prevQualified = 1 OR yearQualified = 1
+    ORDER BY block_name, gp_name
+    `,
+    params
+  );
+
+  const names = await getScopeNames(ctx);
+
+  const medalFromStreak = (n) => {
+    if (n >= 3) return 'GOLD';
+    if (n === 2) return 'SILVER';
+    if (n === 1) return 'BRONZE';
+    return 'NONE';
+  };
+
+  /** Consecutive qualified years ending at endYear (walk back). */
+  const streakEndingAt = (flags, endYear) => {
+    let n = 0;
+    for (let y = endYear; y >= historyFrom; y -= 1) {
+      if (!flags[y]) break;
+      n += 1;
+    }
+    return n;
+  };
+
+  const rows = (result.recordset || []).map((r) => {
+    const flags = {
+      2023: Number(r.q2023) === 1,
+      2024: Number(r.q2024) === 1,
+      2025: Number(r.q2025) === 1,
+      2026: Number(r.q2026) === 1,
+    };
+    const prevQualified = Number(r.prevQualified) === 1;
+    const yearQualified = Number(r.yearQualified) === 1;
+    const prevStreak = prevQualified ? streakEndingAt(flags, prevYear) : 0;
+    const yearStreak = yearQualified ? streakEndingAt(flags, year) : 0;
+    // Prefer stored medal; fall back to streak-derived medal
+    const previousMedal =
+      prevQualified && r.prevMedal && ['BRONZE', 'SILVER', 'GOLD'].includes(String(r.prevMedal).toUpperCase())
+        ? String(r.prevMedal).toUpperCase()
+        : medalFromStreak(prevStreak);
+    const currentMedal =
+      yearQualified && r.yearMedal && ['BRONZE', 'SILVER', 'GOLD'].includes(String(r.yearMedal).toUpperCase())
+        ? String(r.yearMedal).toUpperCase()
+        : medalFromStreak(yearStreak);
+
+    return {
+      gpId: r.gp_id,
+      gpName: r.gp_name,
+      blockId: r.block_id,
+      blockName: r.block_name,
+      districtName: r.district_name,
+      qualified2023: flags[2023] ? 1 : 0,
+      qualified2024: flags[2024] ? 1 : 0,
+      qualified2025: flags[2025] ? 1 : 0,
+      qualified2026: flags[2026] ? 1 : 0,
+      prevYear,
+      year,
+      previousYearQualified: prevQualified ? 1 : 0,
+      previousMedal: prevQualified ? previousMedal : 'NONE',
+      currentYearQualified: yearQualified ? 1 : 0,
+      currentMedal: yearQualified ? currentMedal : 'NONE',
+      consecutiveYears: yearQualified ? yearStreak : prevStreak,
+      yearsQualifiedLabel: [2023, 2024, 2025, 2026]
+        .filter((y) => flags[y] && y >= historyFrom && y <= historyTo)
+        .join(', '),
+    };
+  });
+
+  const previousYearRows = rows.filter((r) => r.previousYearQualified === 1);
+  const currentYearRows = rows.filter((r) => r.currentYearQualified === 1);
+
+  return {
+    year,
+    prevYear,
+    districtId: ctx.districtId,
+    districtName: names.districtName,
+    blockId: ctx.blockId,
+    blockName: names.blockName,
+    rule: {
+      oneYear: 'BRONZE',
+      twoYears: 'SILVER',
+      threeOrMore: 'GOLD',
+      note: '1st consecutive year = Bronze, 2nd = Silver, 3rd+ = Gold. Previous-year qualified GPs feed the next year medal.',
+    },
+    summary: {
+      previousYearQualified: previousYearRows.length,
+      currentYearQualified: currentYearRows.length,
+      bronze: currentYearRows.filter((r) => r.currentMedal === 'BRONZE').length,
+      silver: currentYearRows.filter((r) => r.currentMedal === 'SILVER').length,
+      gold: currentYearRows.filter((r) => r.currentMedal === 'GOLD').length,
+      prevBronze: previousYearRows.filter((r) => r.previousMedal === 'BRONZE').length,
+      prevSilver: previousYearRows.filter((r) => r.previousMedal === 'SILVER').length,
+      prevGold: previousYearRows.filter((r) => r.previousMedal === 'GOLD').length,
+    },
+    /** GPs qualified in previous year — these are the ones that unlock Bronze→Silver→Gold next year */
+    previousYearRows,
+    /** GPs qualified in the selected year with computed consecutive medal */
+    currentYearRows,
+    rows,
+  };
+}
+
 module.exports = {
   getSummary,
   getDrilldown,
   getActions,
+  getMedalProgression,
   exportWorkbook,
 };

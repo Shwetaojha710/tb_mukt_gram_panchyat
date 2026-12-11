@@ -1,7 +1,7 @@
 export type NdLevel = 'state' | 'district' | 'block';
 /** Top tabs: one Overview (level from filters) + Action Items */
 export type NdView = 'overview' | 'actions';
-export type NdActionType = 'pending-tests' | 'zero-case-pending' | 'poshan-pending';
+export type NdActionType = 'qualified' | 'pending-tests' | 'zero-case-pending' | 'poshan-pending';
 
 /** Resolve dashboard level from geography filters (all roles). */
 export function ndLevelFromFilters(f: Pick<NdFilters, 'districtId' | 'blockId'>): NdLevel {

@@ -41,4 +41,13 @@ async function exportExcel(req, res, next) {
   }
 }
 
-module.exports = { summary, drilldown, actions, exportExcel };
+async function medalProgression(req, res, next) {
+  try {
+    const data = await newDashboardService.getMedalProgression(req.user, req.query);
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { summary, drilldown, actions, exportExcel, medalProgression };

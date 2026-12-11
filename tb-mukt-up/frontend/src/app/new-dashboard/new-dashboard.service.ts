@@ -42,6 +42,25 @@ export class NewDashboardService {
     });
   }
 
+  /** Previous-year qualified GPs + consecutive Bronze/Silver/Gold for a district. */
+  medalProgression(filters: NdFilters, year: number) {
+    return this.api.get<
+      NdApiResponse<{
+        year: number;
+        prevYear: number;
+        districtId: number;
+        districtName: string | null;
+        summary: Record<string, number>;
+        previousYearRows: any[];
+        currentYearRows: any[];
+        rows: any[];
+        rule: Record<string, string>;
+      }>
+    >('/new-dashboard/medal-progression', {
+      params: this.params(filters, { year }),
+    });
+  }
+
   /** Excel: Summary + Drilldown + all Action tables for current filters/level */
   exportExcel(level: NdLevel, filters: NdFilters) {
     const q = new URLSearchParams();

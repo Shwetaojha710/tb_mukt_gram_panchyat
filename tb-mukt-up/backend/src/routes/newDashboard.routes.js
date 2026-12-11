@@ -10,6 +10,7 @@ router.use(authorize('STATE', 'DIVISION', 'DISTRICT', 'TEHSIL', 'BLOCK'));
 router.get('/summary', ctrl.summary);
 router.get('/drilldown', ctrl.drilldown);
 router.get('/actions', ctrl.actions);
+router.get('/medal-progression', ctrl.medalProgression);
 router.get('/export', ctrl.exportExcel);
 
 module.exports = router;

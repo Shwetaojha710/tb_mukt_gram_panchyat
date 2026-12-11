@@ -219,7 +219,7 @@ async function getDistrictDetail(user, { year, district } = {}) {
  * Year-wise TBMP Data (2023, 2024, 2025) with strict year separation,
  * alphabetical district sorting, and backend role-based district scoping.
  */
-async function getYearData(user, { year, sheet, q } = {}) {
+async function getYearData(user, { year, sheet, q, district } = {}) {
   const books = loadYearBooks();
   const availableYears = books.map((b) => b.year).sort((a, b) => b - a);
   const requestedYear = year != null && year !== '' ? Number(year) : availableYears[0] || 2025;
@@ -252,6 +252,11 @@ async function getYearData(user, { year, sheet, q } = {}) {
   if (scopedDistrict) {
     const targetKey = districtKey(scopedDistrict);
     rows = rows.filter((r) => !isTotalRow(r) && districtKey(r[dCol]) === targetKey);
+  } else if (district != null && String(district).trim()) {
+    // Optional drilldown filter (e.g. dashboard state user opened one district).
+    // Role scope above always wins; this only narrows unscoped (STATE/DIVISION) users.
+    const targetKey = districtKey(district);
+    rows = rows.filter((r) => !isTotalRow(r) && districtKey(r[dCol]) === targetKey);
   }
 
   const search = String(q || '').trim().toLowerCase();
@@ -272,6 +277,14 @@ async function getYearData(user, { year, sheet, q } = {}) {
     r[0] = idx + 1;
   });
 
+  const masterRes = await query(
+    `SELECT PK_UniqueID AS id, DistrictName AS name FROM dbo.District WHERE ISNULL(IsDeleted, 0) = 0`
+  );
+  const idByKey = new Map();
+  (masterRes.recordset || []).forEach((d) => idByKey.set(districtKey(d.name), d.id));
+  const allRows = [...totals, ...districts];
+  const districtIds = allRows.map((r) => (isTotalRow(r) ? null : idByKey.get(districtKey(r[dCol])) ?? null));
+
   return {
     year: book.year,
     label: book.label,
@@ -283,7 +296,8 @@ async function getYearData(user, { year, sheet, q } = {}) {
       name: srcSheet.name,
       title: srcSheet.title,
       headers: srcSheet.headers,
-      rows: [...totals, ...districts],
+      rows: allRows,
+      districtIds,
     },
   };
 }

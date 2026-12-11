@@ -137,6 +137,11 @@ th[aria-sort] .sort-ico {
   box-shadow: inset 3px 0 0 #d64545, 1px 0 0 var(--tb-line);
 }
 
+.dt-table tbody tr.row-active td {
+  background: #e3effa;
+  font-weight: 600;
+}
+
 .dt-table tbody tr.row-muted td {
   color: var(--tb-muted);
 }

@@ -107,7 +107,7 @@
           </li>
           <li>
             <strong>Testing totals</strong> = SUM of presumptive tests from <em>SUBMITTED</em> TB entries only
-            (Lab Register &amp; NAAT Register). Previous-year tests use the same From–To months shifted back one year, matched by GP ID.
+            (Lab Register &amp; NAAT Register).
           </li>
           <li *ngIf="level !== 'block'">
             Click a {{ childLabel }} in the table below to open its overview (filters update automatically).
@@ -162,6 +162,30 @@
         </div>
       </div>
 
+      <!-- On district/block: Year-wise TBMP + previous-year qualified GPs first -->
+      <ng-container *ngIf="level === 'district' || level === 'block'">
+        <app-nd-tbmp-year
+          [level]="level"
+          [district]="s.scope.districtName"
+          [fromYear]="filters.fromYear"
+          [toYear]="filters.toYear"
+        ></app-nd-tbmp-year>
+
+        <app-nd-medal-progression
+          [filters]="filters"
+          [districtId]="filters.districtId"
+          [districtName]="s.scope.districtName"
+        ></app-nd-medal-progression>
+      </ng-container>
+
+      <!-- Qualified GP names for current filters / level -->
+      <app-nd-action-items
+        [filters]="filters"
+        [types]="qualifiedOnly"
+        [showDistrict]="level === 'state'"
+        [numbered]="false"
+      ></app-nd-action-items>
+
       <!-- District-level: Poshan Potli gap list -->
       <app-nd-action-items
         *ngIf="level === 'district'"
@@ -213,6 +237,16 @@
           </ng-container>
         </p>
       </div>
+
+      <!-- State view: Year-wise TBMP after drilldown -->
+      <app-nd-tbmp-year
+        *ngIf="level === 'state'"
+        [level]="level"
+        [district]="s.scope.districtName"
+        [fromYear]="filters.fromYear"
+        [toYear]="filters.toYear"
+        [filters]="filters"
+      ></app-nd-tbmp-year>
     </ng-container>
   </ng-container>
 </div>
