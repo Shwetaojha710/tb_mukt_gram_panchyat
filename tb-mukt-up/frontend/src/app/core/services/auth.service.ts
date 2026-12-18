@@ -75,17 +75,9 @@ export class AuthService {
     return !!this.getToken();
   }
 
-  dashboardRouteForRole(role?: string) {
-    switch (role) {
-      case 'STATE':
-      case 'DIVISION':
-        return '/dashboard/state';
-      case 'DISTRICT':
-      case 'TEHSIL':
-        return '/dashboard/district';
-      default:
-        return '/dashboard/block';
-    }
+  /** After login / already-authenticated redirect: always open Dashboard Overview first. */
+  dashboardRouteForRole(_role?: string) {
+    return '/new-dashboard';
   }
 
   private persist(token: string, user: AuthUser) {

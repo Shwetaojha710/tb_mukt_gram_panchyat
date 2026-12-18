@@ -20,6 +20,11 @@ export const routes: Routes = [
       import('./auth/forgot-password/forgot-password.component').then((m) => m.ForgotPasswordComponent),
   },
   {
+    path: 'privacy-policy',
+    loadComponent: () =>
+      import('./legal/privacy-policy/privacy-policy.component').then((m) => m.PrivacyPolicyComponent),
+  },
+  {
     path: '',
     canActivate: [authGuard],
     loadComponent: () => import('./layout/layout.component').then((m) => m.LayoutComponent),
